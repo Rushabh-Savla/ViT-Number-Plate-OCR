@@ -1,0 +1,19 @@
+# Virtual environment
+venv/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# IDE
+.vscode/
+
+# PyTorch checkpoints
+*.pth
+*.pt
+
+# Temporary files
+*.tmp
+*.log
+/data
