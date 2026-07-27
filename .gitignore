@@ -3,17 +3,32 @@ venv/
 
 # Python
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
 
 # IDE
 .vscode/
 
-# PyTorch checkpoints
+# Dataset
+/data
+
+# Model checkpoints
 *.pth
 *.pt
+*.ckpt
 
-# Temporary files
-*.tmp
+# Logs
 *.log
-/data
+
+# Temporary
+*.tmp
+
+# Jupyter
+.ipynb_checkpoints/
+/config.local
+/tmp
+/cache
+
+
+# Experiment outputs
+model_checkpoint/results_v1/
+model_checkpoint/results_v1_test/

@@ -1,0 +1,5 @@
+outs:
+- md5: 3748a62fecbc6c65ad627b5f9a0b5901
+  size: 158652847
+  hash: md5
+  path: best_model_v1.pth
