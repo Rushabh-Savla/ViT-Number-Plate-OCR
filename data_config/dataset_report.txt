@@ -3,14 +3,14 @@ ANPR DATASET PREPARATION REPORT
 Source folders           : 76
 Total images             : 9110
 Valid samples            : 9105
-Unique plate labels      : 8712
+Unique plate labels      : 8708
 Missing first labels     : 2
 Missing second labels    : 1
 Empty first labels       : 2
-Empty second labels      : 6404
+Empty second labels      : 6409
 Empty complete labels    : 2
 Corrupt images           : 0
-Repeated plate identities: 391
-Images in repeated plates: 784
+Repeated plate identities: 395
+Images in repeated plates: 792
 Exact duplicate groups   : 0
 Images in duplicate groups: 0
