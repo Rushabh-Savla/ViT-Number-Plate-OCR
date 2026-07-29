@@ -1,0 +1,31 @@
+services:
+
+  vit_npr:
+
+    image: vit_npr_tf:latest
+
+    container_name: vit_npr_tf
+
+    stdin_open: true
+
+    tty: true
+
+    ipc: host
+
+    working_dir: /workspace
+
+    volumes:
+      - ../:/workspace
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities:
+                - gpu
+
+    ulimits:
+      memlock: -1
+      stack: 67108864
