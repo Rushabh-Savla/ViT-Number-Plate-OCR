@@ -1,0 +1,5 @@
+[core]
+    remote = nas_storage
+['remote "nas_storage"']
+    url = ssh://annotation@192.168.1.178:2222/ai_data_collection/ANPR_Dataset
+    ask_password = false
