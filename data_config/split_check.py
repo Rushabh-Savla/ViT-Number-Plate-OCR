@@ -19,6 +19,8 @@ EXPECTED = set(
     + string.digits
 )
 
+MAX_LABEL_LENGTH = 12
+
 
 def load(path):
 
@@ -58,6 +60,8 @@ def main():
 
     split_chars = {}
 
+    total_long_labels = 0
+
     print(
         "=" * 70
     )
@@ -86,11 +90,23 @@ def main():
 
         max_ctc = 0
 
+        long_labels = []
+
         for row in rows:
 
             label = row[
                 "label"
             ].strip().upper()
+
+            if len(label) > MAX_LABEL_LENGTH:
+
+                long_labels.append(
+                    (
+                        row["image"],
+                        label,
+                        len(label)
+                    )
+                )
 
             characters.update(
                 label
@@ -182,6 +198,11 @@ def main():
         )
 
         print(
+            f"Labels > {MAX_LABEL_LENGTH:<2} chars : "
+            f"{len(long_labels)}"
+        )
+
+        print(
             f"Max CTC requirement  : "
             f"{max_ctc}"
         )
@@ -190,6 +211,30 @@ def main():
             f"CTC max label        : "
             f"{max_ctc_label}"
         )
+
+        if long_labels:
+
+            print(
+                "\nLabels exceeding maximum length:"
+            )
+
+            print(
+                "-" * 70
+            )
+
+            for image, label, length in long_labels[:20]:
+
+                print(
+                    f"{length:2d} | {label} | {image}"
+                )
+
+            if len(long_labels) > 20:
+
+                print(
+                    f"... and {len(long_labels)-20} more"
+                )
+
+        total_long_labels += len(long_labels)
 
     print(
         "\n"
@@ -273,6 +318,13 @@ def main():
         raise RuntimeError(
             "Validation/Test contain characters "
             "not represented in training."
+        )
+
+    if total_long_labels:
+
+        raise RuntimeError(
+            f"{total_long_labels} labels exceed "
+            f"{MAX_LABEL_LENGTH} characters."
         )
 
     print(
