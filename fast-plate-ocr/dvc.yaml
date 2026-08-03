@@ -2,10 +2,19 @@ metrics:
 - ../model_checkpoint/results_v2/dvclive/logs/metrics.json
 - ../model_checkpoint/results_v2/logs/metrics.json
 - ../model_checkpoint/dvclive_v2_2/logs/metrics.json
+- ../model_checkpoint/dvclive_v2_2_pad_test/logs/metrics.json
+- ../model_checkpoint/dvclive_v2_2_weighted_pad/logs/metrics.json
+- ../model_checkpoint/dvclive_v2_3/logs/metrics.json
 plots:
 - ../model_checkpoint/results_v2/dvclive/logs/plots/metrics:
     x: step
 - ../model_checkpoint/results_v2/logs/plots/metrics:
     x: step
 - ../model_checkpoint/dvclive_v2_2/logs/plots/metrics:
+    x: step
+- ../model_checkpoint/dvclive_v2_2_pad_test/logs/plots/metrics:
+    x: step
+- ../model_checkpoint/dvclive_v2_2_weighted_pad/logs/plots/metrics:
+    x: step
+- ../model_checkpoint/dvclive_v2_3/logs/plots/metrics:
     x: step

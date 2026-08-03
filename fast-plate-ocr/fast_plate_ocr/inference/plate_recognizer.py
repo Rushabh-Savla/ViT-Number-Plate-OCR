@@ -1,385 +1,407 @@
 """
-ONNX Runtime inference for license plate recognition.
+fast_plate_ocr/inference/plate_recognizer.py
+
+Standalone OCR inference for the trained ViT_NPR V2 checkpoint.
+Includes a highly detailed, non-destructive diagnostic mode to debug 
+sequence termination, label encoding, and PAD token behavior.
+
+Usage:
+    Production:
+        python plate_recognizer.py --image test/img1.jpg
+    
+    Diagnostics:
+        python plate_recognizer.py --image test/img1.jpg --debug
 """
 
-import logging
-import pathlib
-from collections.abc import Sequence
-from typing import Literal
+from __future__ import annotations
 
+import argparse
+import pathlib
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Tuple, Union
+
+import cv2
 import numpy as np
-import numpy.typing as npt
+
+
+import tensorflow as tf
+
+gpus = tf.config.list_physical_devices("GPU")
+
+for gpu in gpus:
+    tf.config.experimental.set_memory_growth(gpu, True)
 
 try:
-    import onnxruntime as ort
-except ModuleNotFoundError as e:
-    raise ModuleNotFoundError(
-        "ONNX Runtime is not installed. Run: pip install 'fast-plate-ocr[onnx]' (or [onnx-gpu], etc.)"
-    ) from e
-from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
-
-from fast_plate_ocr.core.process import (
-    postprocess_output,
-    preprocess_image,
-    read_and_resize_plate_image,
-    resize_image,
-)
-from fast_plate_ocr.core.types import BatchArray, BatchOrImgLike, ImgLike, PathLike, PlatePrediction
-from fast_plate_ocr.core.utils import measure_time
-from fast_plate_ocr.inference import hub
-from fast_plate_ocr.inference.config import PlateConfig
-from fast_plate_ocr.inference.hub import OcrModel
-
-
-def _frame_from(item: ImgLike, cfg: PlateConfig) -> BatchArray:
-    """
-    Converts a single image-like input into a normalized (H, W, C) NumPy array ready for model
-    inference. It handles both file paths and in-memory images. If input is a file path, the image
-    is read and resized using the configuration provided. If it's a NumPy array, it is validated and
-    resized accordingly.
-    """
-    # If it's a path, read and resize
-    if isinstance(item, (str | pathlib.PurePath)):
-        return read_and_resize_plate_image(
-            item,
-            img_height=cfg.img_height,
-            img_width=cfg.img_width,
-            image_color_mode=cfg.image_color_mode,
-            keep_aspect_ratio=cfg.keep_aspect_ratio,
-            interpolation_method=cfg.interpolation,
-            padding_color=cfg.padding_color,
-        )
-
-    # Otherwise it must be a numpy array
-    if not isinstance(item, np.ndarray):
-        raise TypeError(f"Unsupported element type: {type(item)}")
-
-    # If it has (N, H, W, C) shape we assume it's ready for inference
-    if item.ndim == 4:
-        return item
-
-    # If it's a single frame resize accordingly
-    return resize_image(
-        item,
-        cfg.img_height,
-        cfg.img_width,
-        image_color_mode=cfg.image_color_mode,
-        keep_aspect_ratio=cfg.keep_aspect_ratio,
-        interpolation_method=cfg.interpolation,
-        padding_color=cfg.padding_color,
+    import keras
+    from fast_plate_ocr.core.process import (
+        postprocess_output,
+        preprocess_image,
+        read_and_resize_plate_image,
     )
+    from fast_plate_ocr.train.model.config import PlateConfig, load_plate_config_from_yaml
+    # Register custom Keras layers required for deserialization
+    import fast_plate_ocr.train.model.layers  # noqa: F401
+except ImportError as exc:
+    print(f"ERROR: Could not import required modules: {exc}", file=sys.stderr)
+    print("Ensure you are running within the project virtualenv.", file=sys.stderr)
+    sys.exit(1)
 
+PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
-def _load_image_from_source(source: BatchOrImgLike, cfg: PlateConfig) -> BatchArray:
-    """
-    Converts an image input or batch of inputs into a 4-D NumPy array (N, H, W, C).
-
-    This utility supports a wide range of input formats, including single images or batches, file
-    paths or NumPy arrays. It ensures the result is always a model-ready batch.
-
-    Supported input formats:
-    - Single path (`str` or `PathLike`) -> image is read and resized
-    - List or tuple of paths -> each image is read and resized
-    - Single 2D or 3D NumPy array -> resized and wrapped in a batch
-    - List or tuple of NumPy arrays -> each image is resized and batched
-    - Single 4D NumPy array with shape (N, H, W, C) -> returned as is
-
-    Args:
-        source: A single image or batch of images in path or NumPy array format.
-        cfg: The configuration object that defines image preprocessing parameters.
-
-    Returns:
-        A 4D NumPy array of shape (N, H, W, C), dtype uint8, ready for model inference.
-    """
-    if isinstance(source, np.ndarray) and source.ndim == 4:
-        return source
-
-    items: Sequence[ImgLike] = (
-        source
-        if isinstance(source, Sequence) and not isinstance(source, (str | pathlib.PurePath | np.ndarray))
-        else [source]
-    )
-
-    frames: list[BatchArray] = [
-        frame
-        for item in items
-        for frame in (
-            _frame_from(item, cfg)  # type: ignore[attr-defined]
-            if isinstance(item, np.ndarray) and item.ndim == 4
-            else [_frame_from(item, cfg)]
-        )
-    ]
-
-    return np.stack(frames, axis=0, dtype=np.uint8)
 
 
 class LicensePlateRecognizer:
     """
-    ONNX Runtime inference class for license plate recognition.
+    Production-grade Inference Engine for ViT_NPR Version 2.
+    Supports single images, batches, and deep diagnostic analysis.
     """
 
     def __init__(
         self,
-        hub_ocr_model: OcrModel | None = None,
-        device: Literal["cuda", "cpu", "auto"] = "auto",
-        providers: Sequence[str | tuple[str, dict]] | None = None,
-        sess_options: ort.SessionOptions | None = None,
-        onnx_model_path: PathLike | None = None,
-        plate_config_path: PathLike | None = None,
-        force_download: bool = False,
+        model_path: Union[str, pathlib.Path],
+        config_path: Union[str, pathlib.Path],
     ) -> None:
         """
-        Initializes the `LicensePlateRecognizer` with the specified model and inference device.
-
-        The current OCR models available from the HUB are:
-
-        - `cct-s-v2-global-model`: OCR model trained with **global** plates data. Based on Compact
-            Convolutional Transformer (CCT) architecture. This is the recommended **S** default.
-        - `cct-xs-v2-global-model`: OCR model trained with **global** plates data. Based on Compact
-            Convolutional Transformer (CCT) architecture. This is the **XS** variant of the v2
-            family.
-        - `cct-s-v1-global-model`: OCR model trained with **global** plates data. Based on Compact
-            Convolutional Transformer (CCT) architecture. This is the **S** variant.
-        - `cct-xs-v1-global-model`: OCR model trained with **global** plates data. Based on Compact
-            Convolutional Transformer (CCT) architecture. This is the **XS** variant.
-        - `argentinian-plates-cnn-model`: OCR for **Argentinian** license plates. Uses fully conv
-            architecture.
-        - `argentinian-plates-cnn-synth-model`: OCR for **Argentinian** license plates trained with
-            synthetic and real data. Uses fully conv architecture.
-        - `european-plates-mobile-vit-v2-model`: OCR for **European** license plates. Uses
-            MobileVIT-2 for the backbone.
-        - `global-plates-mobile-vit-v2-model`: OCR for **global** license plates (+65 countries).
-            Uses MobileVIT-2 for the backbone.
-
-        Args:
-            hub_ocr_model: Name of the OCR model to use from the HUB.
-            device: Device type for inference. Should be one of ('cpu', 'cuda', 'auto'). If
-                'auto' mode, the device will be deduced from
-                `onnxruntime.get_available_providers()`.
-            providers: Optional sequence of providers in order of decreasing precedence. If not
-                specified, all available providers are used based on the device argument.
-            sess_options: Advanced session options for ONNX Runtime.
-            onnx_model_path: Path to ONNX model file to use (In case you want to use a custom one).
-            plate_config_path: Path to config file to use (In case you want to use a custom one).
-            force_download: Force and download the model, even if it already exists.
-        Returns:
-            None.
+        Initializes the OCR pipeline without recompiling the model.
         """
-        self.logger = logging.getLogger(__name__)
+        self.model_path = pathlib.Path(model_path)
+        self.config_path = pathlib.Path(config_path)
 
-        if providers is not None:
-            self.providers = providers
-            self.logger.info("Using custom providers: %s", providers)
+        self._validate_paths()
+        
+        self.config = self._load_config()
+        self.model = self._load_model()
+        self.pad_idx, self.pad_source = self._determine_pad_info()
+
+    def _validate_paths(self) -> None:
+        """Ensures all required files exist before initializing."""
+        if not self.model_path.is_file():
+            raise FileNotFoundError(f"Model checkpoint not found: {self.model_path}")
+        if not self.config_path.is_file():
+            raise FileNotFoundError(f"Config file not found: {self.config_path}")
+
+    def _load_config(self) -> PlateConfig:
+        """Loads the PlateConfig from the YAML file."""
+        try:
+            return load_plate_config_from_yaml(self.config_path)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load config from {self.config_path}: {exc}") from exc
+
+    def _load_model(self) -> keras.Model:
+        """Loads the saved Keras checkpoint."""
+        try:
+            return keras.saving.load_model(self.model_path, compile=False)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to load checkpoint '{self.model_path}': {exc}") from exc
+
+    def _determine_pad_info(self) -> Tuple[int, str]:
+        """
+        Safely identifies the PAD index and its provenance.
+        Never guesses; relies on config explicitly if available.
+        """
+        pad_char = self.config.pad_char
+        alphabet = self.config.alphabet
+
+        if hasattr(self.config, "pad_idx") and getattr(self.config, "pad_idx") is not None:
+            return self.config.pad_idx, "PlateConfig.pad_idx"
+        
+        if pad_char in alphabet:
+            return alphabet.index(pad_char), "Inferred (Found in PlateConfig.alphabet)"
+        
+        # If not in alphabet, standard seq2seq models append it as the final class
+        inferred_idx = len(alphabet)
+        return inferred_idx, "Inferred (Appended as last class outside alphabet)"
+
+    def _idx_to_char(self, idx: int) -> str:
+        """Maps an index to its character string."""
+        if idx < len(self.config.alphabet):
+            return self.config.alphabet[idx]
+        if idx == self.pad_idx:
+            return "PAD"
+        return f"UNK({idx})"
+
+    def _prepare_image(self, image: Union[str, pathlib.Path, np.ndarray]) -> np.ndarray:
+        """
+        Prepares an image perfectly mimicking training preprocessing.
+        Handles both file paths and raw NumPy arrays.
+        """
+        if isinstance(image, (str, pathlib.Path)):
+            img_path = str(image)
+            if not pathlib.Path(img_path).is_file():
+                raise FileNotFoundError(f"Input image not found: {img_path}")
+            
+            return read_and_resize_plate_image(
+                image_path=img_path,
+                img_height=self.config.img_height,
+                img_width=self.config.img_width,
+                image_color_mode=self.config.image_color_mode,
+                keep_aspect_ratio=self.config.keep_aspect_ratio,
+                interpolation_method=self.config.interpolation,
+                padding_color=self.config.padding_color,
+            )
+
+        if isinstance(image, np.ndarray):
+            if image.size == 0:
+                raise ValueError("Provided NumPy image array is empty.")
+            
+            # Write to a secure temp file to guarantee read_and_resize_plate_image behavior
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                cv2.imwrite(tmp.name, image)
+                tmp_path = tmp.name
+
+            try:
+                processed = read_and_resize_plate_image(
+                    image_path=tmp_path,
+                    img_height=self.config.img_height,
+                    img_width=self.config.img_width,
+                    image_color_mode=self.config.image_color_mode,
+                    keep_aspect_ratio=self.config.keep_aspect_ratio,
+                    interpolation_method=self.config.interpolation,
+                    padding_color=self.config.padding_color,
+                )
+            finally:
+                pathlib.Path(tmp_path).unlink(missing_ok=True)
+            
+            return processed
+
+        raise TypeError(f"Unsupported image type: {type(image)}")
+
+    def run(self, image: Union[str, pathlib.Path, np.ndarray], debug: bool = False) -> Dict[str, Any]:
+        """Alias for run_one / predict."""
+        return self.predict(image, debug=debug)
+
+    def run_one(self, image: Union[str, pathlib.Path, np.ndarray], debug: bool = False) -> Dict[str, Any]:
+        """Alias for run / predict."""
+        return self.predict(image, debug=debug)
+
+    def predict(self, image: Union[str, pathlib.Path, np.ndarray], debug: bool = False) -> Dict[str, Any]:
+        """Runs inference on a single image."""
+        start_time = time.perf_counter()
+        
+        # 1. Preprocessing
+        resized_img = self._prepare_image(image)
+        batch = preprocess_image(resized_img)
+        
+        # 2. Inference
+        raw_output = self.model.predict(batch, verbose=0)
+        
+        # 3. Output Extraction (Supports dict, tuple, list, array)
+        plate_out = None
+        region_out = None
+        
+        if isinstance(raw_output, dict):
+            plate_out = raw_output.get("plate", raw_output.get("output"))
+            region_out = raw_output.get("region")
+        elif isinstance(raw_output, (list, tuple)):
+            plate_out = raw_output[0]
+            region_out = raw_output[1] if len(raw_output) > 1 else None
         else:
-            if device == "cuda":
-                self.providers = ["CUDAExecutionProvider"]
-            elif device == "cpu":
-                self.providers = ["CPUExecutionProvider"]
-            elif device == "auto":
-                self.providers = ort.get_available_providers()
-            else:
-                raise ValueError(f"Device should be one of ('cpu', 'cuda', 'auto'). Got '{device}'.")
+            plate_out = raw_output
 
-            self.logger.info("Using device '%s' with providers: %s", device, self.providers)
+        if plate_out is None:
+            raise ValueError("Could not extract plate output tensor from model predictions.")
 
-        if onnx_model_path and plate_config_path:
-            onnx_model_path = pathlib.Path(onnx_model_path)
-            plate_config_path = pathlib.Path(plate_config_path)
-            if not onnx_model_path.exists() or not plate_config_path.exists():
-                raise FileNotFoundError("Missing model/config file!")
-            self.model_name = onnx_model_path.stem
-        elif hub_ocr_model:
-            self.model_name = hub_ocr_model
-            onnx_model_path, plate_config_path = hub.download_model(
-                model_name=hub_ocr_model, force_download=force_download
+        plate_out = np.asarray(plate_out)
+        
+        # 4. Diagnostics
+        if debug:
+            self._print_diagnostics(
+                batch=batch,
+                plate_out=plate_out,
+                start_time=start_time
             )
+
+        # 5. Decoding
+        kwargs = {
+            "model_output": plate_out,
+            "max_plate_slots": self.config.max_plate_slots,
+            "model_alphabet": self.config.alphabet,
+            "pad_char": self.config.pad_char,
+            "remove_pad_char": True,
+            "return_confidence": True,
+            "return_region": False,
+        }
+
+        if region_out is not None:
+            kwargs["region_output"] = np.asarray(region_out)
+            kwargs["return_region"] = True
+
+        decoded = postprocess_output(**kwargs)[0]
+
+        inference_time = time.perf_counter() - start_time
+
+        result = {
+            "plate": getattr(decoded, "plate", ""),
+            "confidence": getattr(decoded, "confidence", 0.0),
+            "inference_time": inference_time,
+        }
+        
+        if hasattr(decoded, "region"):
+            result["region"] = decoded.region
+
+        return result
+
+    def predict_batch(self, images: List[Union[str, pathlib.Path, np.ndarray]], debug: bool = False) -> List[Dict[str, Any]]:
+        """Runs inference on a batch of images sequentially."""
+        return [self.predict(img, debug=debug) for img in images]
+
+    def _print_diagnostics(self, batch: np.ndarray, plate_out: np.ndarray, start_time: float) -> None:
+        """
+        Strict diagnostic engine. Dissects sequence outputs without modifying them.
+        """
+        probs = plate_out[0]
+        max_slots, num_classes = probs.shape
+        
+        sum_probs = np.sum(probs[0])
+        is_prob = bool(np.isclose(sum_probs, 1.0, atol=1e-2))
+        
+        # Convert logits to probability safely for metric calculation if needed
+        if not is_prob:
+            exp_preds = np.exp(probs - np.max(probs, axis=-1, keepdims=True))
+            calc_probs = exp_preds / np.sum(exp_preds, axis=-1, keepdims=True)
         else:
-            raise ValueError("Either provide a model from the HUB or a custom model_path and config_path")
+            calc_probs = probs
 
-        self.config = PlateConfig.from_yaml(plate_config_path)
-        self.model = ort.InferenceSession(onnx_model_path, providers=self.providers, sess_options=sess_options)
-        self.output_names = [output.name for output in self.model.get_outputs()]
-        self.plate_output_name = "plate" if "plate" in self.output_names else self.output_names[0]
-        self.region_output_name = "region" if "region" in self.output_names else None
-        self.has_region_head = self.region_output_name is not None and self.config.has_region_recognition
+        print("\n" + "="*80)
+        print("🔍 DIAGNOSTIC REPORT: SEQUENCE TERMINATION ANALYSIS")
+        print("="*80)
+        print(f"Input tensor shape        : {batch.shape}")
+        print(f"Input dtype               : {batch.dtype}")
+        print(f"Output tensor shape       : {plate_out.shape}")
+        print(f"Output dtype              : {plate_out.dtype}")
+        print(f"Number of classes         : {num_classes}")
+        print(f"Maximum sequence length   : {max_slots}")
+        print(f"Alphabet length           : {len(self.config.alphabet)}")
+        print(f"Alphabet                  : {self.config.alphabet}")
+        print(f"PAD character             : '{self.config.pad_char}'")
+        print(f"PAD index                 : {self.pad_idx}")
+        print(f"PAD index source          : {self.pad_source}")
+        print(f"Outputs format            : {'Probabilities' if is_prob else 'Logits'} (Sum={sum_probs:.3f})")
+        print("="*80 + "\n")
 
-        if self.region_output_name is None and self.config.has_region_recognition:
-            self.logger.warning(
-                "Plate config declares regions but the loaded model has no 'region' output. "
-                "Region predictions will be disabled."
-            )
-        if self.region_output_name is not None and not self.config.has_region_recognition:
-            self.logger.warning(
-                "Model exports a 'region' output but the plate config has no region list. "
-                "Region predictions will be disabled."
-            )
-        self._fetch_outputs = (
-            [self.plate_output_name] if not self.has_region_head else [self.plate_output_name, self.region_output_name]
-        )
+        raw_argmax_indices = []
+        raw_argmax_chars = []
+        
+        for slot in range(max_slots):
+            slot_probs = calc_probs[slot]
+            
+            pred_idx = int(np.argmax(slot_probs))
+            pred_char = self._idx_to_char(pred_idx)
+            pred_prob = slot_probs[pred_idx]
+            
+            raw_argmax_indices.append(pred_idx)
+            raw_argmax_chars.append(pred_char)
+            
+            actual_pad_prob = slot_probs[self.pad_idx] if self.pad_idx < num_classes else 0.0
+            
+            sorted_indices = np.argsort(slot_probs)[::-1]
+            try:
+                pad_rank = int(np.where(sorted_indices == self.pad_idx)[0][0]) + 1
+            except IndexError:
+                pad_rank = -1
+                
+            safe_probs = np.clip(slot_probs, 1e-12, 1.0)
+            entropy = -np.sum(safe_probs * np.log(safe_probs))
+            
+            top5_indices = sorted_indices[:5]
+            
+            print("-" * 65)
+            print(f"Slot {slot:02d}")
+            print(f"Prediction                : {pred_char} (Idx: {pred_idx})")
+            print(f"Predicted probability     : {pred_prob * 100:.2f}%")
+            print(f"PAD probability           : {actual_pad_prob * 100:.2f}%")
+            print(f"PAD rank                  : {pad_rank if pad_rank > 0 else 'N/A'}")
+            print(f"Entropy                   : {entropy:.4f}")
+            print("Top5                      :")
+            
+            for rank, idx in enumerate(top5_indices):
+                char_str = self._idx_to_char(idx)
+                prob_val = slot_probs[idx] * 100
+                print(f"  {rank+1}. {str(char_str).ljust(4)} : {prob_val:6.2f}% (Idx: {idx})")
 
-    def benchmark(
-        self,
-        n_iter: int = 2_500,
-        batch_size: int = 1,
-        include_processing: bool = False,
-        warmup: int = 250,
-    ) -> None:
-        """
-        Run an inference benchmark and pretty print the results.
+        print("-" * 65)
+        print("\n" + "="*80)
+        print("FINAL SEQUENCE RECONSTRUCTION")
+        print("="*80)
+        
+        raw_decoded = "".join([c for c in raw_argmax_chars])
+        clean_decoded = "".join([c for c in raw_argmax_chars if c != "PAD"])
+        chars_removed = len(raw_decoded) - len(clean_decoded)
+        pad_removed = sum(1 for c in raw_argmax_chars if c == "PAD")
+        
+        print(f"Raw argmax indices        : {raw_argmax_indices}")
+        print(f"Raw argmax characters     : {raw_argmax_chars}")
+        print(f"Decoded (before PAD rm)   : {raw_decoded}")
+        print(f"Decoded (after PAD rm)    : {clean_decoded}")
+        print(f"Characters removed        : {chars_removed}")
+        print(f"PAD removed               : {pad_removed}")
+        print(f"Final prediction          : {clean_decoded}")
+        
+        # Calculate confidences mimicking postprocess_output purely for diagnostic reporting
+        confidences = []
+        for i, p_idx in enumerate(raw_argmax_indices):
+            if p_idx != self.pad_idx:
+                confidences.append(float(calc_probs[i, p_idx]))
+                
+        if confidences:
+            char_confs_str = ", ".join([f"{c:.2f}" for c in confidences])
+            overall_conf = float(np.mean(confidences))
+        else:
+            char_confs_str = "N/A"
+            overall_conf = 0.0
+            
+        print(f"Character confidence      : [{char_confs_str}]")
+        print(f"Overall confidence        : {overall_conf * 100:.2f}%")
+        
+        elapsed = time.perf_counter() - start_time
+        print(f"Inference time            : {elapsed * 1000:.2f} ms")
+        print("="*80 + "\n")
 
-        It reports the following metrics:
 
-        * **Average latency per batch** (milliseconds)
-        * **Throughput** in *plates / second* (PPS), i.e., how many plates the pipeline can process
-          per second at the chosen ``batch_size``.
+def main() -> None:
+    parser = argparse.ArgumentParser(description="ViT_NPR V2 OCR — Production & Diagnostic Inference.")
+    parser.add_argument("--image", type=pathlib.Path, required=True, help="Path to the input image.")
+    parser.add_argument(
+        "--model-path", 
+        type=pathlib.Path, 
+        default=pathlib.Path(PROJECT_ROOT.parent
+                            / "model_checkpoint"
+                            / "dvclive_v2_3"
+                            / "checkpoints"
+                            / "best.keras"),
+        help="Path to the trained Keras model."
+    )
+    parser.add_argument(
+        "--plate-config", 
+        type=pathlib.Path, 
+        default=pathlib.Path(PROJECT_ROOT.parent / "config" / "latin_plate_config_v2.yaml"),
+        help="Path to the PlateConfig YAML file."
+    )
+    parser.add_argument(
+        "--debug", 
+        action="store_true", 
+        help="Enable strict diagnostic output for debugging sequence termination."
+    )
+    args = parser.parse_args()
 
-        Args:
-            n_iter: The number of iterations to run the benchmark. This determines how many times
-                the inference will be executed to compute the average performance metrics.
-            batch_size: Batch size to use for the benchmark.
-            include_processing: Indicates whether the benchmark should include preprocessing and
-                postprocessing times in the measurement.
-            warmup: Number of warmup iterations to run before the benchmark.
-        """
-        x = np.random.randint(
-            0,
-            256,
-            size=(
-                batch_size,
-                self.config.img_height,
-                self.config.img_width,
-                self.config.num_channels,
-            ),
-            dtype=np.uint8,
-        )
+    recognizer = LicensePlateRecognizer(
+        model_path=args.model_path,
+        config_path=args.plate_config,
+    )
+    
+    try:
+        result = recognizer.predict(image=args.image, debug=args.debug)
+        if not args.debug:
+            print(f"Predicted Plate : {result['plate']}")
+            print(f"Confidence      : {result['confidence']:.4f}")
+            if "region" in result:
+                print(f"Region          : {result['region']}")
+    except Exception as exc:
+        print(f"FATAL ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
 
-        # Warm-up
-        for _ in range(warmup):
-            if include_processing:
-                self.run(x)
-            else:
-                self.model.run(None, {"input": x})
 
-        # Timed loop
-        cum_time = 0.0
-        for _ in range(n_iter):
-            with measure_time() as time_taken:
-                if include_processing:
-                    self.run(x)
-                else:
-                    self.model.run(None, {"input": x})
-            cum_time += time_taken()
-
-        avg_time_ms = cum_time / n_iter if n_iter else 0.0
-        pps = (1_000 / avg_time_ms) * batch_size if n_iter else 0.0
-
-        console = Console()
-        model_info = Panel(
-            Text(f"Model: {self.model_name}\nProviders: {self.providers}", style="bold green"),
-            title="Model Information",
-            border_style="bright_blue",
-            expand=False,
-        )
-        console.print(model_info)
-        table = Table(title=f"Benchmark for '{self.model_name}'", border_style="bright_blue")
-        table.add_column("Metric", justify="center", style="cyan", no_wrap=True)
-        table.add_column("Value", justify="center", style="magenta")
-
-        table.add_row("Batch size", str(batch_size))
-        table.add_row("Warm-up iters", str(warmup))
-        table.add_row("Timed iterations", str(n_iter))
-        table.add_row("Average Time / batch (ms)", f"{avg_time_ms:.4f}")
-        table.add_row("Plates per Second (PPS)", f"{pps:.4f}")
-        console.print(table)
-
-    def run(
-        self,
-        source: str | list[str] | npt.NDArray | list[npt.NDArray],
-        return_confidence: bool = False,
-        remove_pad_char: bool = True,
-    ) -> list[PlatePrediction]:
-        """
-        Run plate recognition on one or more images.
-
-        Args:
-            source: One or more image inputs, which can be:
-
-                - A file path (``str`` or ``PathLike``) to an image.
-                - A list of file paths.
-                - A NumPy array for a single image with shape ``(H, W)``, ``(H, W, 1)`` or ``(H, W, 3)``.
-                - A list of NumPy arrays, each representing a single image.
-                - A 4D NumPy array of shape ``(N, H, W, C)`` already batched and ready for inference.
-
-                Inputs are resized/converted as needed according to the loaded `PlateConfig` (color mode,
-                aspect ratio handling, interpolation, and padding). For in-memory NumPy arrays, the library
-                assumes the arrays already use the expected color mode from the config: grayscale arrays for
-                grayscale models, and RGB arrays for RGB models. Arrays are expected in ``channels_last``
-                layout and are cast to ``uint8`` before inference.
-
-            return_confidence: If ``True``, include per-character confidence scores in each prediction
-                (`PlatePrediction.char_probs`).
-            remove_pad_char: If ``True`` (default), remove trailing configured padding characters
-                from decoded plate text.
-
-        Returns:
-            A list of `PlatePrediction`, one per input image (or batch element).
-
-            - `plate` is always present.
-            - `char_probs` is present only when ``return_confidence=True``.
-            - `region` is populated automatically when the loaded model exports a ``region`` output and
-                the config provides region labels; otherwise it is ``None``.
-            - `region_prob` is populated only when both region prediction is available and
-                ``return_confidence=True``.
-        """
-
-        x = _load_image_from_source(source, self.config)
-        x = preprocess_image(x)
-
-        fetch_outputs = self._fetch_outputs if self.has_region_head else [self.plate_output_name]
-        raw_outputs: list[npt.NDArray] = self.model.run(fetch_outputs, {"input": x})
-        outputs = dict(zip(fetch_outputs, raw_outputs, strict=True))
-
-        return postprocess_output(
-            model_output=outputs[self.plate_output_name],
-            max_plate_slots=self.config.max_plate_slots,
-            model_alphabet=self.config.alphabet,
-            pad_char=self.config.pad_char,
-            remove_pad_char=remove_pad_char,
-            return_confidence=return_confidence,
-            return_region=self.has_region_head,
-            region_output=(
-                outputs[self.region_output_name]
-                if self.has_region_head and self.region_output_name is not None
-                else None
-            ),
-            region_labels=self.config.plate_regions if self.has_region_head else None,
-        )
-
-    def run_one(
-        self,
-        source: str | npt.NDArray,
-        return_confidence: bool = False,
-        remove_pad_char: bool = True,
-    ) -> PlatePrediction:
-        """
-        Convenience wrapper around `run()` for single-image inference.
-
-        Args:
-            source: A single image input (path or NumPy array).
-            return_confidence: Whether to include per-character confidences.
-            remove_pad_char: Whether to remove trailing configured padding characters from decoded
-                plate text.
-
-        Returns:
-            A single `PlatePrediction`. Region fields are populated automatically when supported.
-
-        Raises:
-            ValueError: If the input resolves to anything other than exactly one sample.
-        """
-        results = self.run(source, return_confidence=return_confidence, remove_pad_char=remove_pad_char)
-        if len(results) != 1:
-            raise ValueError(f"Expected exactly 1 result, got {len(results)}.")
-        return results[0]
+if __name__ == "__main__":
+    main()

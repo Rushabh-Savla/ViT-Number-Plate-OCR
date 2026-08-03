@@ -30,6 +30,7 @@ class PlateRecognitionPyDataset(PyDataset):
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
+        self._printed = False
         annotations = read_annotations_csv(annotations_file)
         root = Path(__file__).resolve().parents[4]
 
@@ -110,6 +111,14 @@ class PlateRecognitionPyDataset(PyDataset):
                 alphabet=self.plate_config.alphabet,
                 pad_char=self.plate_config.pad_char,
             )
+
+            if not self._printed:
+                print("=" * 80)
+                print("Ground Truth :", row.plate_text)
+                print("Encoded Index:", np.argmax(y_plate, axis=-1))
+                print("=" * 80)
+                self._printed = True
+            
             if self.transform:
                 x = self.transform(image=x)["image"]
 

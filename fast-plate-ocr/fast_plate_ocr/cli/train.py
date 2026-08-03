@@ -40,7 +40,7 @@ from fast_plate_ocr.train.model.model_builders import build_model
 from fast_plate_ocr.train.model.model_schema import load_model_config_from_yaml
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[3]
-DEFAULT_OUTPUT = PROJECT_ROOT / "model_checkpoint" /  "dvclive_v2_2"
+DEFAULT_OUTPUT = PROJECT_ROOT / "model_checkpoint" /  "dvclive_v2_2_test"
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
 logger = logging.getLogger(__name__)

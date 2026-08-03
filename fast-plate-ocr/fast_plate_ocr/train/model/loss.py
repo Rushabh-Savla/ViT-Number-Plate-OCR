@@ -1,41 +1,84 @@
 """
-Masked loss functions for license plate recognition models.
-Guarantees numerical stability and prevents padding gradient contamination.
+Weighted loss functions for license plate recognition.
+
+Instead of completely ignoring PAD tokens or treating them equally to
+real characters, this implementation gives PAD tokens a smaller weight.
+
+Recommended defaults:
+    Character weight = 1.0
+    PAD weight       = 0.2
 """
 
 from keras import losses, ops
+
+
+def _weighted_loss(
+    y_true,
+    y_pred,
+    *,
+    vocabulary_size,
+    pad_idx,
+    pad_weight,
+    char_weight,
+    loss_fn,
+):
+    """
+    Shared weighted loss implementation.
+
+    Character tokens receive full supervision.
+    PAD tokens receive reduced supervision.
+    """
+
+    y_true = ops.reshape(y_true, (-1, vocabulary_size))
+    y_pred = ops.reshape(y_pred, (-1, vocabulary_size))
+
+    true_labels = ops.argmax(y_true, axis=-1)
+
+    is_pad = ops.equal(true_labels, pad_idx)
+
+    weights = ops.where(
+        is_pad,
+        ops.cast(pad_weight, "float32"),
+        ops.cast(char_weight, "float32"),
+    )
+
+    loss = loss_fn(y_true, y_pred)
+
+    loss = ops.cast(loss, "float32")
+    loss = loss * weights
+
+    return ops.mean(loss)
 
 
 def masked_cce_loss(
     vocabulary_size: int,
     pad_idx: int = 0,
     label_smoothing: float = 0.005,
+    pad_weight: float = 0.20,
+    char_weight: float = 1.0,
 ):
     """
-    Categorical Cross-Entropy with explicit padding masking.
-    Label smoothing is applied exclusively to non-padding sequence positions.
+    Weighted categorical cross entropy.
+
+    PAD tokens are supervised with reduced weight instead of being ignored.
     """
 
     def cce(y_true, y_pred):
-        # Reshape to 2D matrices: (Batch * Slots, Vocab)
-        y_true_flat = ops.reshape(y_true, (-1, vocabulary_size))
-        y_pred_flat = ops.reshape(y_pred, (-1, vocabulary_size))
 
-        # Extract ground truth token indices and generate validity mask
-        true_labels = ops.argmax(y_true_flat, axis=-1)
-        mask = ops.cast(ops.not_equal(true_labels, pad_idx), dtype="float32")
-
-        # Compute unmasked cross-entropy with label smoothing
-        unmasked_loss = losses.categorical_crossentropy(
-            y_true_flat,
-            y_pred_flat,
-            from_logits=False,
-            label_smoothing=label_smoothing,
+        return _weighted_loss(
+            y_true,
+            y_pred,
+            vocabulary_size=vocabulary_size,
+            pad_idx=pad_idx,
+            pad_weight=pad_weight,
+            char_weight=char_weight,
+            loss_fn=lambda yt, yp: losses.categorical_crossentropy(
+                yt,
+                yp,
+                from_logits=False,
+                label_smoothing=label_smoothing,
+            ),
         )
-
-        # Apply padding mask and normalize over valid tokens
-        masked_loss = ops.multiply(unmasked_loss, ops.cast(mask, dtype=unmasked_loss.dtype))
-        return ops.sum(masked_loss) / (ops.sum(mask) + 1e-7)
 
     return cce
 
@@ -46,40 +89,43 @@ def masked_focal_cce_loss(
     alpha: float = 0.25,
     gamma: float = 2.0,
     label_smoothing: float = 0.005,
+    pad_weight: float = 0.20,
+    char_weight: float = 1.0,
 ):
     """
-    Categorical Focal Cross-Entropy with explicit padding masking.
+    Weighted focal categorical cross entropy.
     """
 
-    def focal_cce(y_true, y_pred):
-        y_true_flat = ops.reshape(y_true, (-1, vocabulary_size))
-        y_pred_flat = ops.reshape(y_pred, (-1, vocabulary_size))
+    def focal(y_true, y_pred):
 
-        true_labels = ops.argmax(y_true_flat, axis=-1)
-        mask = ops.cast(ops.not_equal(true_labels, pad_idx), dtype="float32")
-
-        unmasked_loss = losses.categorical_focal_crossentropy(
-            y_true_flat,
-            y_pred_flat,
-            alpha=alpha,
-            gamma=gamma,
-            from_logits=False,
-            label_smoothing=label_smoothing,
+        return _weighted_loss(
+            y_true,
+            y_pred,
+            vocabulary_size=vocabulary_size,
+            pad_idx=pad_idx,
+            pad_weight=pad_weight,
+            char_weight=char_weight,
+            loss_fn=lambda yt, yp: losses.categorical_focal_crossentropy(
+                yt,
+                yp,
+                alpha=alpha,
+                gamma=gamma,
+                from_logits=False,
+                label_smoothing=label_smoothing,
+            ),
         )
 
-        masked_loss = ops.multiply(
-            ops.cast(unmasked_loss, dtype="float32"),
-            ops.cast(mask, dtype="float32"),
-        )
-        return ops.sum(masked_loss) / (ops.sum(mask) + 1e-7)
+    return focal
 
-    return focal_cce
 
-# ---------------------------------------------------------------------
-# Backward compatibility aliases
-# ---------------------------------------------------------------------
+# ------------------------------------------------------------------
+# Backward compatibility
+# ------------------------------------------------------------------
 
-def cce_loss(vocabulary_size: int, label_smoothing: float = 0.005):
+def cce_loss(
+    vocabulary_size: int,
+    label_smoothing: float = 0.005,
+):
     return masked_cce_loss(
         vocabulary_size=vocabulary_size,
         pad_idx=0,
