@@ -1,80 +1,85 @@
 """
-Evaluation metrics for license plate recognition models.
+Pad-masked evaluation metrics for license plate recognition models.
 """
 
 from keras import metrics, ops
 
 
-def cat_acc_metric(max_plate_slots: int, vocabulary_size: int):
+def cat_acc_metric(max_plate_slots: int, vocabulary_size: int, pad_idx: int = 0):
     """
-    Categorical accuracy metric (character-level).
+    Character-level accuracy computed exclusively over non-padding slots.
     """
 
     def char_acc(y_true, y_pred):
-        """
-        Per-character categorical accuracy averaged over the plate.
-        """
-        y_true = ops.reshape(y_true, newshape=(-1, max_plate_slots, vocabulary_size))
-        y_pred = ops.reshape(y_pred, newshape=(-1, max_plate_slots, vocabulary_size))
-        return ops.mean(metrics.categorical_accuracy(y_true, y_pred))
+        y_true_res = ops.reshape(y_true, (-1, max_plate_slots, vocabulary_size))
+        y_pred_res = ops.reshape(y_pred, (-1, max_plate_slots, vocabulary_size))
+
+        true_labels = ops.argmax(y_true_res, axis=-1)
+        pred_labels = ops.argmax(y_pred_res, axis=-1)
+
+        mask = ops.cast(ops.not_equal(true_labels, pad_idx), dtype="float32")
+        matches = ops.multiply(
+            ops.cast(ops.equal(true_labels, pred_labels), dtype="float32"),
+            mask,
+        )
+
+        return ops.sum(matches) / (ops.sum(mask) + 1e-7)
 
     return char_acc
 
 
-def plate_acc_metric(max_plate_slots: int, vocabulary_size: int):
+def plate_acc_metric(max_plate_slots: int, vocabulary_size: int, pad_idx: int = 0):
     """
-    Plate accuracy metric (exact match).
+    Exact sequence match metric ignoring padding positions.
     """
 
     def acc(y_true, y_pred):
-        """
-        1 if the whole plate is correct, else 0.
-        """
-        y_true = ops.reshape(y_true, newshape=(-1, max_plate_slots, vocabulary_size))
-        y_pred = ops.reshape(y_pred, newshape=(-1, max_plate_slots, vocabulary_size))
-        y_pred = ops.cast(y_pred, dtype="float32")
-        et = ops.equal(ops.argmax(y_true, axis=-1), ops.argmax(y_pred, axis=-1))
-        return ops.mean(ops.cast(ops.all(et, axis=-1, keepdims=False), dtype="float32"))
+        y_true_res = ops.reshape(y_true, (-1, max_plate_slots, vocabulary_size))
+        y_pred_res = ops.reshape(y_pred, (-1, max_plate_slots, vocabulary_size))
+
+        true_labels = ops.argmax(y_true_res, axis=-1)
+        pred_labels = ops.argmax(y_pred_res, axis=-1)
+
+        mask = ops.not_equal(true_labels, pad_idx)
+        matches = ops.equal(true_labels, pred_labels)
+
+        # A slot is valid if matches ground truth OR if it is a padding position
+        slot_correct = ops.logical_or(matches, ops.logical_not(mask))
+        sequence_correct = ops.all(slot_correct, axis=-1)
+
+        return ops.mean(ops.cast(sequence_correct, dtype="float32"))
 
     return acc
 
 
 def top_3_k_metric(vocabulary_size: int):
     """
-    Top-3 accuracy metric (character-level).
+    Top-3 character classification accuracy across active positions.
     """
 
     def top3_acc(y_true, y_pred):
-        """
-        True character is in top-3 predictions.
-        """
-        y_true = ops.reshape(y_true, newshape=(-1, vocabulary_size))
-        y_pred = ops.reshape(y_pred, newshape=(-1, vocabulary_size))
-        y_pred = ops.cast(y_pred, dtype="float32")
-        return ops.mean(metrics.top_k_categorical_accuracy(y_true, y_pred, k=3))
+        y_true_flat = ops.reshape(y_true, (-1, vocabulary_size))
+        y_pred_flat = ops.reshape(ops.cast(y_pred, "float32"), (-1, vocabulary_size))
+        return ops.mean(metrics.top_k_categorical_accuracy(y_true_flat, y_pred_flat, k=3))
 
     return top3_acc
 
 
-def plate_len_acc_metric(
-    max_plate_slots: int,
-    vocabulary_size: int,
-    pad_token_index: int,
-):
+def plate_len_acc_metric(max_plate_slots: int, vocabulary_size: int, pad_idx: int = 0):
     """
-    Plate-length accuracy metric.
+    Sequence length prediction accuracy.
     """
 
     def len_acc(y_true, y_pred):
-        """
-        Proportion of plates whose predicted length matches the ground-truth length.
-        """
-        y_true = ops.reshape(y_true, (-1, max_plate_slots, vocabulary_size))
-        y_pred = ops.reshape(ops.cast(y_pred, "float32"), (-1, max_plate_slots, vocabulary_size))
-        true_idx = ops.argmax(y_true, axis=-1)
-        pred_idx = ops.argmax(y_pred, axis=-1)
-        true_len = ops.sum(ops.cast(ops.not_equal(true_idx, pad_token_index), "int32"), axis=-1)
-        pred_len = ops.sum(ops.cast(ops.not_equal(pred_idx, pad_token_index), "int32"), axis=-1)
+        y_true_res = ops.reshape(y_true, (-1, max_plate_slots, vocabulary_size))
+        y_pred_res = ops.reshape(ops.cast(y_pred, "float32"), (-1, max_plate_slots, vocabulary_size))
+
+        true_labels = ops.argmax(y_true_res, axis=-1)
+        pred_labels = ops.argmax(y_pred_res, axis=-1)
+
+        true_len = ops.sum(ops.cast(ops.not_equal(true_labels, pad_idx), "int32"), axis=-1)
+        pred_len = ops.sum(ops.cast(ops.not_equal(pred_labels, pad_idx), "int32"), axis=-1)
+
         return ops.mean(ops.cast(ops.equal(true_len, pred_len), dtype="float32"))
 
     return len_acc

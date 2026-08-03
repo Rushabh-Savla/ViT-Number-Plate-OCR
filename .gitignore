@@ -36,3 +36,7 @@ model_checkpoint/results_v1_test/
 trained_models/
 annotation_backup/
 review_contact_sheet.jpg
+
+/data
+/temp
+/model_checkpoint

@@ -1,13 +1,11 @@
 """
-Model builder functions for supported architectures.
+Model builder functions with float32 classification head enforcement.
 """
 
 from collections.abc import Sequence
-
 import keras
 import numpy as np
 from keras import layers
-
 from fast_plate_ocr.train.model.config import PlateConfig
 from fast_plate_ocr.train.model.layers import (
     PatchExtractor,
@@ -30,26 +28,20 @@ def _build_cct_model(
     plate_cfg: PlateConfig,
     enable_region_head: bool,
 ) -> keras.Model:
-    # 1. Input
     inputs = layers.Input(shape=input_shape)
 
-    # 2. Rescale & conv stem
     data_rescale = cfg.rescaling.to_keras_layer()
     x = _build_stem_from_config(cfg.tokenizer.blocks)(data_rescale(inputs))
 
-    # 3. Patch extraction: (B, H, W, C) -> (B, num_patches, C*patch_size**2)
     x = PatchExtractor(patch_size=cfg.tokenizer.patch_size)(x)
 
-    # 5. Optional patch MLP
     if cfg.tokenizer.patch_mlp is not None:
         x = cfg.tokenizer.patch_mlp.to_keras_layer()(x)
 
-    # 6. Positional embeddings
     if cfg.tokenizer.positional_emb:
         seq_len = keras.ops.shape(x)[1]
         x = x + PositionEmbedding(sequence_length=seq_len, name="pos_emb")(x)
 
-    # 7. N x TransformerBlock's
     dpr = list(np.linspace(0.0, cfg.transformer_encoder.stochastic_depth, cfg.transformer_encoder.layers))
     for i, rate in enumerate(dpr, 1):
         x = TransformerBlock(
@@ -65,7 +57,6 @@ def _build_cct_model(
             name=f"transformer_block_{i}",
         )(x)
 
-    # 8. Reduce to a fixed number of tokens
     token_features = TokenReducer(
         num_tokens=plate_cfg.max_plate_slots,
         projection_dim=cfg.transformer_encoder.projection_dim,
@@ -77,7 +68,6 @@ def _build_cct_model(
         norm_type=cfg.transformer_encoder.normalization,
     )(x)
 
-    # 9. Add N transformer blocks AFTER TokenReduce (use same settings as other blocks)
     post_reduce_layers = cfg.transformer_encoder.post_token_reducer_layers
     x = token_features
     for i in range(1, post_reduce_layers + 1):
@@ -94,18 +84,18 @@ def _build_cct_model(
             name=f"post_reduce_transformer_block_{i}",
         )(x)
 
-    # 10. Project reduced tokens to vocab
+    # Output projection explicitly forced to float32 precision
     plate_logits = VocabularyProjection(
         vocabulary_size=plate_cfg.vocabulary_size,
         dropout_rate=cfg.transformer_encoder.head_mlp_dropout,
+        dtype="float32",
         name="plate",
     )(x)
 
     if enable_region_head:
         if not plate_cfg.plate_regions:
-            raise ValueError("Region head requested, but no regions are defined in the plate config.")
+            raise ValueError("Region head requested, but no regions defined in plate config.")
 
-        # 11. Add N transformer blocks before SeqPool for region branch
         region_x = x
         region_pre_seqpool_layers = cfg.transformer_encoder.region_pre_seqpool_layers
         for i in range(1, region_pre_seqpool_layers + 1):
@@ -123,7 +113,12 @@ def _build_cct_model(
             )(region_x)
 
         pooled_tokens = SequencePooling(name="region_seq_pool")(region_x)
-        region_logits = layers.Dense(len(plate_cfg.plate_regions), activation="softmax", name="region")(pooled_tokens)
+        region_logits = layers.Dense(
+            len(plate_cfg.plate_regions),
+            activation="softmax",
+            dtype="float32",
+            name="region",
+        )(pooled_tokens)
         outputs = {"plate": plate_logits, "region": region_logits}
     else:
         outputs = {"plate": plate_logits}
@@ -136,9 +131,6 @@ def build_model(
     plate_cfg: PlateConfig,
     enable_region_head: bool = False,
 ) -> keras.Model:
-    """
-    Build a Keras model based on the specified model and plate configuration.
-    """
     if model_cfg.model == "cct":
         return _build_cct_model(
             cfg=model_cfg,

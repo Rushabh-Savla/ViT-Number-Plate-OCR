@@ -23,3 +23,5 @@ scikit-learn
 tensorboard
 
 pydantic>=2.5
+
+dvclive
