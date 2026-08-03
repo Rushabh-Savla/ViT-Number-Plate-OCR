@@ -1,5 +1,0 @@
-outs:
-- md5: 9df5b9824ebe106356a385b952253ae3
-  size: 158652719
-  hash: md5
-  path: last_model_v1.pth
