@@ -67,6 +67,52 @@ cd fast-plate-ocr
 ``` bash
 pip install -e .
 ```
+------------------------------------------------------------------------
+# Docker
+
+The project includes Docker support to provide a reproducible training and inference environment.
+
+## Build Docker Image
+
+```bash
+docker build -t vit_npr .
+```
+
+## Run Container
+
+```bash
+docker run --gpus all \
+    -it \
+    -v $(pwd):/workspace \
+    vit_npr
+```
+
+## Run Existing Container
+
+```bash
+docker start -ai <container_name>
+```
+
+## Docker Compose
+
+```bash
+docker compose up
+```
+
+or
+
+```bash
+docker-compose up
+```
+
+## Verify Installation
+
+```bash
+python -m fast_plate_ocr.cli.train --help
+```
+
+Inside the container all project dependencies including TensorFlow,
+OpenCV, ONNX Runtime and CUDA libraries are preconfigured.
 
 ------------------------------------------------------------------------
 
