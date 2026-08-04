@@ -157,7 +157,7 @@ Training
    ▼
 Best Checkpoint
    │
-   ├── TensorFlow Inference
+   └── TensorFlow Inference
 ```
 
 ------------------------------------------------------------------------
