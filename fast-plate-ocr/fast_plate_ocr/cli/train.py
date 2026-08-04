@@ -3,6 +3,7 @@ import logging
 import pathlib
 import platform
 import sys
+import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
 from io import StringIO
@@ -32,7 +33,10 @@ from fast_plate_ocr.cli.utils import print_params
 from fast_plate_ocr.train.data.augmentation import default_train_augmentation
 from fast_plate_ocr.train.data.dataset import PlateRecognitionPyDataset
 from fast_plate_ocr.train.model.config import load_plate_config_from_yaml
-from fast_plate_ocr.train.model.loss import masked_cce_loss, masked_focal_cce_loss
+from fast_plate_ocr.train.model.loss import (
+    MaskedCCELoss,
+    MaskedFocalCCELoss,
+)
 from fast_plate_ocr.train.model.metric import (
     cat_acc_metric, plate_acc_metric, plate_len_acc_metric, top_3_k_metric
 )
@@ -40,7 +44,7 @@ from fast_plate_ocr.train.model.model_builders import build_model
 from fast_plate_ocr.train.model.model_schema import load_model_config_from_yaml
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parents[3]
-DEFAULT_OUTPUT = PROJECT_ROOT / "model_checkpoint" /  "dvclive_v2_2_test"
+DEFAULT_OUTPUT = PROJECT_ROOT / "model_checkpoint" /  "dvclive_v2_4"
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s | %(message)s")
 logger = logging.getLogger(__name__)
@@ -175,6 +179,7 @@ class ExperimentManager:
         lr: float,
         p_cfg: Any,
         dataset_info: dict[str, Any],
+        best_epoch=None,
     ) -> None:
         h = history.history
         end_time = datetime.now()
@@ -279,6 +284,44 @@ def train(
 ):
     exp = ExperimentManager(base_dir=pathlib.Path(output_dir))
     exp.setup()
+    shutil.copy2(
+    model_config_file,
+    exp.config_dir / pathlib.Path(model_config_file).name,
+)
+
+    shutil.copy2(
+    plate_config_file,
+    exp.config_dir / pathlib.Path(plate_config_file).name,
+)
+
+    if augmentation_path:
+        shutil.copy2(
+            augmentation_path,
+            exp.config_dir / pathlib.Path(augmentation_path).name,
+    )
+
+    training_args = {
+    "model_config_file": str(model_config_file),
+    "plate_config_file": str(plate_config_file),
+    "annotations": str(annotations),
+    "val_annotations": str(val_annotations),
+    "epochs": epochs,
+    "batch_size": batch_size,
+    "learning_rate": lr,
+    "weight_decay": weight_decay,
+    "plate_loss": plate_loss,
+    "label_smoothing": label_smoothing,
+    "seed": seed,
+    "optimizer": "AdamW",
+    "learning_rate": lr,
+    "weight_decay": weight_decay,
+    "clipnorm": global_clipnorm,
+    "ema": use_ema,
+}
+    
+
+    with open(exp.config_dir / "training_args.json", "w") as f:
+        json.dump(training_args, f, indent=4)
 
     _log_fh = open(exp.train_log, "a", buffering=1)
     _orig_stdout, _orig_stderr = sys.stdout, sys.stderr
@@ -337,6 +380,7 @@ def train(
             use_ema=use_ema,
             ema_momentum=0.999,
         )
+        
 
         # Exclude normalization layers, biases, and positional embeddings from weight decay
         opt.exclude_from_weight_decay(
@@ -344,13 +388,24 @@ def train(
         )
 
         p_loss = (
-            masked_cce_loss(p_cfg.vocabulary_size, pad_idx=p_cfg.pad_idx, label_smoothing=label_smoothing)
-            if plate_loss == "cce"
-            else masked_focal_cce_loss(
-                p_cfg.vocabulary_size, pad_idx=p_cfg.pad_idx, alpha=plate_focal_alpha,
-                gamma=plate_focal_gamma, label_smoothing=label_smoothing
-            )
-        )
+    MaskedCCELoss(
+        vocabulary_size=p_cfg.vocabulary_size,
+        pad_idx=p_cfg.pad_idx,
+        label_smoothing=label_smoothing,
+        pad_weight=0.20,
+        char_weight=1.0,
+    )
+    if plate_loss == "cce"
+    else MaskedFocalCCELoss(
+        vocabulary_size=p_cfg.vocabulary_size,
+        pad_idx=p_cfg.pad_idx,
+        alpha=plate_focal_alpha,
+        gamma=plate_focal_gamma,
+        label_smoothing=label_smoothing,
+        pad_weight=0.20,
+        char_weight=1.0,
+    )
+)
         r_loss = (
             keras.losses.CategoricalCrossentropy()
             if region_loss == "cce"

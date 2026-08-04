@@ -17,7 +17,10 @@ import numpy.typing as npt
 from fast_plate_ocr.core.process import read_and_resize_plate_image
 from fast_plate_ocr.core.types import ImageColorMode, ImageInterpolation, PaddingColor
 from fast_plate_ocr.train.model.config import PlateConfig
-from fast_plate_ocr.train.model.loss import cce_loss, focal_cce_loss
+from fast_plate_ocr.train.model.loss import (
+    MaskedCCELoss,
+    MaskedFocalCCELoss,
+)
 from fast_plate_ocr.train.model.metric import (
     cat_acc_metric,
     plate_acc_metric,
@@ -76,8 +79,14 @@ def load_keras_model(
     )
 
     custom_objects = {
-        "cce": cce_loss(vocabulary_size=plate_config.vocabulary_size),
-        "focal_cce": focal_cce_loss(vocabulary_size=plate_config.vocabulary_size),
+    "MaskedCCELoss": MaskedCCELoss(
+         vocabulary_size=plate_config.vocabulary_size,
+        pad_idx=plate_config.pad_idx,
+    ),
+    "MaskedFocalCCELoss": MaskedFocalCCELoss(
+        vocabulary_size=plate_config.vocabulary_size,
+        pad_idx=plate_config.pad_idx,
+    ),
         "char_acc": cat_acc,
         "acc": plate_acc,
         "top3_acc": top3_acc,
