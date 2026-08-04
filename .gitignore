@@ -40,3 +40,16 @@ review_contact_sheet.jpg
 /data
 /temp
 /model_checkpoint
+
+
+.dvc/config.local
+.dvc/tmp
+.dvc/cache
+
+data_config/master.csv
+data_config/train.csv
+data_config/val.csv
+data_config/test.csv
+data_config/review_contact_sheet.jpg
+data_config/annotation_backup/
+data_config/dataset_report.txt
